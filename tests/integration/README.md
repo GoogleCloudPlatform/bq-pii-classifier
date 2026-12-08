@@ -102,27 +102,42 @@ integration.tfvars.tpl  Terraform variables template
 
 `.github/workflows/integration-test.yml` runs exactly the same `run.sh` against a shared project.
 
-It triggers on `pull_request_target`, so it can reach repository secrets for a pull request from a
-fork. **The gate is the `run-integration-test` label**: nothing runs, not even the checkout, until a
-maintainer applies it. Applying the label means "I have read this code and I am willing to run it
-against our cloud project with our credentials" — it is an approval to execute, not an approval to
-merge. The job checks out the pull request's head SHA explicitly, because `pull_request_target`
-otherwise checks out the base branch and would happily test the wrong code.
+It triggers on `pull_request`, and on `workflow_dispatch` for manual runs.
 
-Be clear about the scope of that approval. The label stays on the pull request, and every later push
-re-runs the workflow against the new head commit without asking again. That is deliberate — a
-contributor fixing a review comment should not need a second round trip to re-test — but it means
-the label approves *the pull request*, not one particular diff. Remove it once you are no longer
-willing to let whatever lands on that branch run unattended.
+**`pull_request`, deliberately not `pull_request_target`.** The latter runs in the base
+repository's context and so can hand secrets to a workflow that checks out a contributor's code.
+That makes it a fundamentally insecure trigger, and Google's organization-level scanning rejects
+it outright. Under `pull_request` a fork's code simply never receives a secret, which removes the
+hazard rather than managing it.
 
-Authentication is Workload Identity Federation, never a service account key. The repository needs:
+**The `run-integration-test` label is a cost control, not a security boundary.** Since a fork gets
+no credentials either way, the label's only job is to stop a ten-minute deploy running on every
+push to every pull request. A maintainer adds it to the ones worth the time and the cloud spend,
+and removes it to stop further runs. It stays on across pushes, so each new commit on a labelled
+pull request re-tests automatically.
 
-| Kind   | Name                          | Value                                          |
-| ------ | ----------------------------- | ---------------------------------------------- |
-| secret | `INTEGRATION_WIF_PROVIDER`    | full provider resource name                     |
-| secret | `INTEGRATION_SERVICE_ACCOUNT` | CI service account email                        |
-| var    | `INTEGRATION_PROJECT_ID`      | the shared integration project                  |
-| var    | `INTEGRATION_REGION`          | its region, used for both compute and data      |
+**A fork's pull request cannot run it, and is skipped rather than failed.** The workflow detects
+`github.event.pull_request.head.repo.fork`, reports in the job summary that a fork has no access
+to secrets, and points at the manual path. To test a fork's changes, a maintainer runs the
+workflow from the Actions tab with `ref` set to `refs/pull/<number>/merge`, which executes from
+the base repository where the credentials live. The same input accepts any branch, tag or SHA.
+
+On `pull_request` the workflow tests the **merge commit** — the code as it would land, not the
+branch tip in isolation. That is also the SHA the images are tagged with.
+
+There is no pull request comment. The check's own pass or fail status is the signal, which keeps
+the job down to `contents: read` and `id-token: write` and avoids needing a writable token.
+
+Authentication is Workload Identity Federation, never a service account key. The repository needs
+these four values, each readable as either an Actions variable or a secret. The workflow resolves
+`vars.X || secrets.X` so that runs started by Dependabot, which read a separate store, work too:
+
+| Name                          | Value                                      |
+| ----------------------------- | ------------------------------------------ |
+| `INTEGRATION_WIF_PROVIDER`    | full provider resource name                 |
+| `INTEGRATION_SERVICE_ACCOUNT` | CI service account email                    |
+| `INTEGRATION_PROJECT_ID`      | the shared integration project              |
+| `INTEGRATION_REGION`          | its region, used for both compute and data  |
 
 Set the pool, provider and service account up as `google-github-actions/auth` documents, then grant
 that account what it needs:
