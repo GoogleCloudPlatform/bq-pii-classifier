@@ -1,0 +1,203 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Deploys the pull request's code into a shared Google Cloud project, runs an
+# inspection, and asserts what it tagged. See tests/integration/README.md.
+name: Integration test
+
+# `pull_request`, deliberately not `pull_request_target`. The latter runs in the
+# context of the base repository and hands secrets to a workflow checking out a
+# contributor's code, which is why it is treated as a fundamentally insecure
+# trigger and cannot pass this organization's security scanning.
+#
+# The trade-off is that a pull request from a fork gets no secrets at all and so
+# cannot reach the integration project. The job detects that and skips with an
+# explanation rather than failing; a maintainer runs it for the fork through
+# workflow_dispatch, which executes from the base repository where the secrets
+# live.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          Ref to test: a branch, tag or SHA. For a fork's pull request use
+          refs/pull/<number>/merge. Defaults to the branch this is run from.
+        required: false
+        default: ""
+
+# Queue runs instead of overlapping them: the environment is shared, and two
+# runs applying different image tags to it would assert against a deployment
+# neither of them produced. cancel-in-progress must stay false, because
+# canceling a run mid `terraform apply` leaves the environment half applied.
+concurrency:
+  group: integration-test
+  cancel-in-progress: false
+
+# Granted per job instead of here, so the gate job cannot mint an OIDC token
+# just because the job that needs one shares the workflow with it.
+permissions: {}
+
+jobs:
+  # Decides whether a run can actually reach the integration project, and says
+  # so out loud when it cannot. A job-level `if` alone would skip silently,
+  # leaving a contributor to guess why nothing happened.
+  gate:
+    name: Gate
+    # Reads the event payload only: no checkout, no cloud access.
+    permissions: {}
+    # The label is a cost control, not a security boundary. Under
+    # `pull_request` a fork's code never sees a secret, so the label's job is
+    # only to keep a full deploy from running on every push to every pull
+    # request. A maintainer adds it to the ones worth the ten minutes and the
+    # cloud spend, and takes it off to stop further runs.
+    #
+    # On a `labeled` event only the gate label starts a run, so adding some
+    # unrelated label to a pull request that already carries the gate does not
+    # kick off another deployment.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'run-integration-test') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-integration-test'))
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.decide.outputs.should_run }}
+    steps:
+      - name: Decide whether secrets are reachable
+        id: decide
+        # Empty for workflow_dispatch, where there is no pull request payload
+        # and the run is already executing from the base repository.
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [[ "${IS_FORK}" == "true" ]]; then
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            {
+              echo "### Integration test skipped"
+              echo
+              echo "This pull request comes from a fork. On the \`pull_request\` trigger a"
+              echo "fork gets no access to repository secrets, so the run cannot authenticate"
+              echo "to the integration project."
+              echo
+              echo "A maintainer can run it from the Actions tab via **workflow_dispatch**,"
+              echo "setting \`ref\` to \`refs/pull/${PR_NUMBER}/merge\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "Skipping: fork pull requests cannot reach repository secrets."
+            echo "Run it manually with workflow_dispatch instead; see the job summary."
+          else
+            echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            echo "Secrets are reachable; running the integration test."
+          fi
+
+  integration-test:
+    name: Integration test
+    needs: gate
+    if: needs.gate.outputs.should_run == 'true'
+    permissions:
+      contents: read # check out the code under test
+      id-token: write # mint the OIDC token Workload Identity Federation exchanges
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # Each value is read from an Actions variable first and a secret second.
+      # A Dependabot-triggered run reads a separate store, so the same name can
+      # live in either place depending on how the run was started, and `||`
+      # resolves whichever one is populated.
+      - name: Check the environment is configured
+        run: |
+          missing=""
+          [[ -n "${WIF_PROVIDER}" ]] || missing="${missing} INTEGRATION_WIF_PROVIDER"
+          [[ -n "${SERVICE_ACCOUNT}" ]] || missing="${missing} INTEGRATION_SERVICE_ACCOUNT"
+          [[ -n "${PROJECT_ID}" ]] || missing="${missing} INTEGRATION_PROJECT_ID"
+          [[ -n "${REGION}" ]] || missing="${missing} INTEGRATION_REGION"
+          if [[ -n "${missing}" ]]; then
+            echo "Not configured for integration tests, missing:${missing}" >&2
+            echo "Set each as an Actions variable or secret. See tests/integration/README.md." >&2
+            exit 1
+          fi
+        env:
+          WIF_PROVIDER: ${{ vars.INTEGRATION_WIF_PROVIDER || secrets.INTEGRATION_WIF_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ vars.INTEGRATION_SERVICE_ACCOUNT || secrets.INTEGRATION_SERVICE_ACCOUNT }}
+          PROJECT_ID: ${{ vars.INTEGRATION_PROJECT_ID || secrets.INTEGRATION_PROJECT_ID }}
+          REGION: ${{ vars.INTEGRATION_REGION || secrets.INTEGRATION_REGION }}
+
+      # On `pull_request` the default ref is the merge commit, which is the code
+      # that would land, so it is what should be tested; `inputs.ref` is empty
+      # there and checkout falls back to that default. On workflow_dispatch it
+      # carries whatever the maintainer asked for.
+      - name: Checkout the code under test
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          # The checked out code may be a contributor's; leave it no git
+          # credential it could push with.
+          persist-credentials: false
+
+      # Workload Identity Federation, not a service account key:
+      # constraints/iam.disableServiceAccountKeyCreation is commonly enforced,
+      # and a long lived key in repository secrets would be worse anyway.
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ vars.INTEGRATION_WIF_PROVIDER || secrets.INTEGRATION_WIF_PROVIDER }}
+          service_account: ${{ vars.INTEGRATION_SERVICE_ACCOUNT || secrets.INTEGRATION_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+
+      # The repository declares required_version >= 1.12.1, so CI runs exactly
+      # that floor and proves the declared minimum still works. The wrapper is
+      # off because it rewrites terraform's output, which the harness reads.
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: 1.12.1
+          terraform_wrapper: false
+
+      # run.sh tags the images with the short SHA of whatever was checked out,
+      # so on a pull request that is the merge commit. Two branches testing at
+      # once still cannot collide, and the tag still identifies the exact tree
+      # that was deployed.
+      - name: Run the integration test
+        run: tests/integration/run.sh
+        env:
+          PROJECT_ID: ${{ vars.INTEGRATION_PROJECT_ID || secrets.INTEGRATION_PROJECT_ID }}
+          COMPUTE_REGION: ${{ vars.INTEGRATION_REGION || secrets.INTEGRATION_REGION }}
+          DATA_REGION: ${{ vars.INTEGRATION_REGION || secrets.INTEGRATION_REGION }}
+          # Pin the identity rather than trusting whichever credential gcloud
+          # considers active; it is the principal the rendered tfvars grants
+          # fine-grained reader access to.
+          OPERATOR_ACCOUNT: ${{ vars.INTEGRATION_SERVICE_ACCOUNT || secrets.INTEGRATION_SERVICE_ACCOUNT }}
+          # Who holds the lock, and where a waiting developer can look.
+          LOCK_HOLDER: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          LOCK_ORIGIN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Every wait below is tightened from its local default so that a
+          # stage which hangs fails with the harness's own message, inside the
+          # job's 45 minute budget, rather than being killed by GitHub part way
+          # through a terraform apply. A typical run is lock 0 + build 8 +
+          # apply 10 + inspection 8 minutes, so these leave real headroom.
+          #
+          # The sum of the worst cases still exceeds 45 minutes; the job
+          # timeout is the backstop for that, and because a CI run can then
+          # never outlive 45 minutes, the lock's 60 minute TTL is guaranteed to
+          # clear a lock orphaned by such a kill.
+          #
+          # The concurrency group already serializes CI runs, so the only thing
+          # the lock waits on here is a developer running the harness locally.
+          LOCK_TIMEOUT_SECONDS: 600
+          BUILD_TIMEOUT: 20m
+          POLL_TIMEOUT_SECONDS: 900

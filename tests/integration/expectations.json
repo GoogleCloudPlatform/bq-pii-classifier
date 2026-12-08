@@ -1,0 +1,60 @@
+{
+  "_comment": [
+    "Ground truth for the live integration test.",
+    "'columns' maps every column of every fixture table to the info type the",
+    "solution is expected to resolve for it, or null when the column must come",
+    "back with no policy tag at all. The nulls are the point: they catch a",
+    "solution that tags indiscriminately, and the whole 'orders' table is a",
+    "negative control for exactly that.",
+    "'labels' lists the resource labels expected on each table.",
+    "'access_control' names the columns used to prove BigQuery enforces the",
+    "tags rather than merely storing them.",
+    "Changing fixtures/seed.sh means changing this file too: an assertion run",
+    "fails on any fixture column that is missing from here."
+  ],
+  "columns": {
+    "customers": {
+      "customer_id": null,
+      "email_address": "EMAIL_ADDRESS",
+      "phone_number": "PHONE_NUMBER",
+      "payment_method": "CUSTOM_PAYMENT_METHOD",
+      "signup_date": null
+    },
+    "employees": {
+      "row_id": null,
+      "employee_code": "CUSTOM_EMPLOYEE_ID",
+      "department": null
+    },
+    "freetext": {
+      "note_id": null,
+      "notes": "MIXED"
+    },
+    "orders": {
+      "order_id": null,
+      "product_name": null,
+      "quantity": null,
+      "unit_price": null,
+      "order_date": null
+    }
+  },
+  "labels": {
+    "customers": {
+      "contains_email_pii": "true",
+      "contains_phone_pii": "true",
+      "contains_payment_pii": "true"
+    },
+    "employees": {
+      "contains_employee_pii": "true"
+    },
+    "freetext": {
+      "contains_mixed_pii": "true"
+    },
+    "orders": {}
+  },
+  "access_control": {
+    "_comment": "The unprivileged test reader must be denied the first column and served the second.",
+    "table": "customers",
+    "denied_column": "email_address",
+    "allowed_column": "customer_id"
+  }
+}

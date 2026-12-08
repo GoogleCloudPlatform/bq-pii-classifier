@@ -1,0 +1,4 @@
+# The repository root .gitignore carries `lib/` from the standard Python
+# template, where it means a packaging output directory. That pattern has no
+# anchor, so it also swallows this harness's helper directory. Re-include it.
+!lib/
