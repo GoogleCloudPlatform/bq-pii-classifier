@@ -1,0 +1,173 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Deploys the pull request's code into a shared Google Cloud project, runs an
+# inspection, and asserts what it tagged. See tests/integration/README.md.
+name: Integration test
+
+# pull_request_target runs in the context of the base repository, so this
+# workflow can reach secrets even for a fork's pull request. That also means it
+# must never run unreviewed code by accident, which is what the label gate on
+# the job below is for.
+on:
+  pull_request_target:
+    types: [labeled, synchronize, reopened]
+
+# Queue runs instead of overlapping them: the environment is shared, and two
+# runs applying different image tags to it would assert against a deployment
+# neither of them produced. cancel-in-progress must stay false, because
+# canceling a run mid `terraform apply` leaves the environment half applied.
+concurrency:
+  group: integration-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # Required to mint the OIDC token Workload Identity Federation exchanges.
+  id-token: write
+  # Required to post the result back onto the pull request.
+  pull-requests: write
+
+jobs:
+  integration-test:
+    # The security boundary. Every step below runs the pull request's own code
+    # with access to this repository's secrets and to a real Google Cloud
+    # project, and nothing at all runs, not even the checkout, until a
+    # maintainer applies the run-integration-test label after reading the diff.
+    #
+    # Be clear about what the label grants: it is a standing approval for the
+    # pull request, not a one-time approval of one diff. The label stays on,
+    # and every later push re-runs this workflow against the new head commit.
+    # That is deliberate, because a contributor fixing a review comment should
+    # not need a second round trip to re-test, but it means a maintainer who
+    # is no longer willing to run whatever lands on the branch unattended has
+    # to take the label off again.
+    #
+    # On a `labeled` event only the gate label starts a run, so adding some
+    # unrelated label to a pull request that already carries the gate does not
+    # silently kick off another deployment.
+    if: |
+      contains(github.event.pull_request.labels.*.name, 'run-integration-test') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-integration-test')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check the environment is configured
+        run: |
+          missing=""
+          [[ -n "${WIF_PROVIDER}" ]] || missing="${missing} secret INTEGRATION_WIF_PROVIDER"
+          [[ -n "${SERVICE_ACCOUNT}" ]] || missing="${missing} secret INTEGRATION_SERVICE_ACCOUNT"
+          [[ -n "${PROJECT_ID}" ]] || missing="${missing} var INTEGRATION_PROJECT_ID"
+          [[ -n "${REGION}" ]] || missing="${missing} var INTEGRATION_REGION"
+          if [[ -n "${missing}" ]]; then
+            echo "Not configured for integration tests, missing:${missing}" >&2
+            echo "See tests/integration/README.md." >&2
+            exit 1
+          fi
+        env:
+          WIF_PROVIDER: ${{ secrets.INTEGRATION_WIF_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ secrets.INTEGRATION_SERVICE_ACCOUNT }}
+          PROJECT_ID: ${{ vars.INTEGRATION_PROJECT_ID }}
+          REGION: ${{ vars.INTEGRATION_REGION }}
+
+      # pull_request_target checks out the base branch by default, which would
+      # test the wrong code. The head SHA is pinned rather than the head branch
+      # so the commit the maintainer reviewed is the commit that runs.
+      - name: Checkout the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          # The checked out code is a contributor's; leave it no git credential
+          # it could push with.
+          persist-credentials: false
+
+      # Workload Identity Federation, not a service account key:
+      # constraints/iam.disableServiceAccountKeyCreation is commonly enforced,
+      # and a long lived key in repository secrets would be worse anyway.
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.INTEGRATION_WIF_PROVIDER }}
+          service_account: ${{ secrets.INTEGRATION_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      # The repository declares required_version >= 1.12.1, so CI runs exactly
+      # that floor and proves the declared minimum still works. The wrapper is
+      # off because it rewrites terraform's output, which the harness reads.
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.12.1
+          terraform_wrapper: false
+
+      - name: Run the integration test
+        run: tests/integration/run.sh
+        env:
+          PROJECT_ID: ${{ vars.INTEGRATION_PROJECT_ID }}
+          COMPUTE_REGION: ${{ vars.INTEGRATION_REGION }}
+          DATA_REGION: ${{ vars.INTEGRATION_REGION }}
+          # Pin the identity rather than trusting whichever credential gcloud
+          # considers active; it is the principal the rendered tfvars grants
+          # fine-grained reader access to.
+          OPERATOR_ACCOUNT: ${{ secrets.INTEGRATION_SERVICE_ACCOUNT }}
+          # Who holds the lock, and where a waiting developer can look.
+          LOCK_HOLDER: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          LOCK_ORIGIN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Every wait below is tightened from its local default so that a
+          # stage which hangs fails with the harness's own message, inside the
+          # job's 45 minute budget, rather than being killed by GitHub part way
+          # through a terraform apply. A typical run is lock 0 + build 8 +
+          # apply 10 + inspection 8 minutes, so these leave real headroom.
+          #
+          # The sum of the worst cases still exceeds 45 minutes; the job
+          # timeout is the backstop for that, and because a CI run can then
+          # never outlive 45 minutes, the lock's 60 minute TTL is guaranteed to
+          # clear a lock orphaned by such a kill.
+          #
+          # The concurrency group already serializes CI runs, so the only thing
+          # the lock waits on here is a developer running the harness locally.
+          LOCK_TIMEOUT_SECONDS: 600
+          BUILD_TIMEOUT: 20m
+          POLL_TIMEOUT_SECONDS: 900
+
+      - name: Comment the result on the pull request
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const passed = '${{ job.status }}' === 'success';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}` +
+              `/actions/runs/${context.runId}`;
+            // Read the SHA from the event payload rather than interpolating
+            // pull request data into the script text.
+            const sha = context.payload.pull_request.head.sha;
+            const body = [
+              `### Integration test ${passed ? 'passed' : 'failed'}`,
+              '',
+              `- commit: \`${sha}\``,
+              `- run id: [${context.runId}](${runUrl})`,
+              '',
+              passed
+                ? 'The solution deployed, ran, and tagged the fixture tables as expected.'
+                : 'See the run log for the stage that failed.',
+            ].join('\n');
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
