@@ -26,9 +26,18 @@ name: Integration test
 # explanation rather than failing; a maintainer runs it for the fork through
 # workflow_dispatch, which executes from the base repository where the secrets
 # live.
+#
+# `opened` is in the type list so that the workflow is triggered by a pull
+# request that is opened and then never pushed to again. Without it such a
+# pull request produces no run at all, and a check that never runs is not
+# reported as skipped, it is simply absent, which leaves a reviewer unable to
+# tell the integration test apart from one that was never wired up. Running on
+# open costs nothing: the gate job below still decides whether any deploy
+# happens, so an unlabelled pull request skips immediately, but it does so
+# visibly.
 on:
   pull_request:
-    types: [labeled, synchronize, reopened]
+    types: [opened, labeled, synchronize, reopened]
   workflow_dispatch:
     inputs:
       ref:

@@ -15,9 +15,26 @@ name: CI
 
 on: [pull_request]
 
+# Deny by default, and grant per job, so a job added here later starts with
+# nothing rather than inheriting the repository default token.
+permissions: {}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    # Deliberately no contents: write. FIX_GOOGLE_JAVA_FORMAT and
+    # FIX_TERRAFORM_FMT only rewrite files in the runner's workspace, and
+    # super-linter never commits or pushes, so nothing here needs write access
+    # to the repository. It would only be required if a later step committed
+    # the fixes back.
+    #
+    # Deliberately no issues/pull-requests: write either. Those are only for
+    # super-linter's pull request summary comment; without them it logs a
+    # warning and skips the comment, which is not a failure.
+    permissions:
+      contents: read # clone the repository
+      packages: read # pull the super-linter container image
+      statuses: write # MULTI_STATUS defaults to true: one commit status per linter
     steps:
 
       ##########################
@@ -29,6 +46,9 @@ jobs:
           # super-linter needs the full git history to get the
           # list of files that changed across commits
           fetch-depth: 0
+          # Leave no git credential behind in the checkout. super-linter never
+          # pushes, so it has nothing to authenticate with.
+          persist-credentials: false
 
       ################################
       # Run Linter against code base #
