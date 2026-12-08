@@ -305,6 +305,32 @@ else
   #   bigquery.admin                   seed and inspect the fixture dataset
   #   iam.serviceAccountUser           act as the build SA on `builds submit`
   #   serviceusage.serviceUsageConsumer  bill the API calls to this project
+  #   storage.bucketViewer             see below; must be project level
+  #
+  # storage.bucketViewer is the one that is easy to get wrong, so it is worth
+  # being explicit about why it is here and why it is not bucket scoped.
+  #
+  # Before uploading the source, `gcloud builds submit` looks the staging
+  # bucket up with a LIST call:
+  #
+  #   GET /storage/v1/b?prefix=<project>_<region>_cloudbuild&project=<project>
+  #
+  # storage.buckets.list is evaluated against the *project*, not against any
+  # bucket, so a bucket-level binding can never satisfy it no matter how many
+  # buckets are granted or how broad the role on them is. When it is missing
+  # the call returns 403 and gcloud reports:
+  #
+  #   The user is forbidden from accessing the bucket
+  #   [<project>_<region>_cloudbuild]
+  #
+  # which names a single bucket and sends the reader off to check that
+  # bucket's IAM, where everything looks correct. The bucket-scoped grants
+  # further down are still required, for reading and writing the objects; they
+  # are simply a different permission. roles/storage.bucketViewer is the
+  # narrowest predefined role carrying storage.buckets.list: checked against
+  # storage.legacyBucketReader, storage.objectViewer, storage.objectAdmin and
+  # browser, none of which include it, and cloudbuild.builds.editor carries no
+  # storage permission at all.
   for role in \
     roles/cloudbuild.builds.editor \
     roles/artifactregistry.writer \
@@ -312,7 +338,8 @@ else
     roles/logging.viewer \
     roles/bigquery.admin \
     roles/iam.serviceAccountUser \
-    roles/serviceusage.serviceUsageConsumer
+    roles/serviceusage.serviceUsageConsumer \
+    roles/storage.bucketViewer
   do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="serviceAccount:${CI_SERVICE_ACCOUNT}" --role="${role}" --quiet >/dev/null
