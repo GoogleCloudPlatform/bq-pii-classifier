@@ -119,7 +119,9 @@ jobs:
       contents: read # check out the code under test
       id-token: write # mint the OIDC token Workload Identity Federation exchanges
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Stays under the lock's 60 minute TTL, so a job killed by this timeout
+    # cannot wedge the shared environment for longer than the TTL clears.
+    timeout-minutes: 55
 
     steps:
       # Each value is read from an Actions variable first and a secret second.
@@ -196,13 +198,14 @@ jobs:
           LOCK_ORIGIN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # Every wait below is tightened from its local default so that a
           # stage which hangs fails with the harness's own message, inside the
-          # job's 45 minute budget, rather than being killed by GitHub part way
+          # job's 55 minute budget, rather than being killed by GitHub part way
           # through a terraform apply. A typical run is lock 0 + build 8 +
-          # apply 10 + inspection 8 minutes, so these leave real headroom.
+          # apply 10 + inspection 8 + re-apply 5 minutes, so these leave real
+          # headroom.
           #
-          # The sum of the worst cases still exceeds 45 minutes; the job
+          # The sum of the worst cases still exceeds 55 minutes; the job
           # timeout is the backstop for that, and because a CI run can then
-          # never outlive 45 minutes, the lock's 60 minute TTL is guaranteed to
+          # never outlive 55 minutes, the lock's 60 minute TTL is guaranteed to
           # clear a lock orphaned by such a kill.
           #
           # The concurrency group already serializes CI runs, so the only thing

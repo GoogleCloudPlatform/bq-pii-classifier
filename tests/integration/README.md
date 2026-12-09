@@ -20,6 +20,8 @@ ends up enforcing the policy tags the solution applies.
    `customers.customer_id`. A tag nothing enforces is worthless, and this is the only stage that
    catches that. The refusal has to name a policy tag, because a reader that simply lacked read
    access would also be denied and would prove nothing.
+6. **A second `terraform apply` does not destroy the accumulated DLP findings.** See
+   [the second apply](#the-second-apply) below.
 
 Expected results live in [`expectations.json`](expectations.json). Changing the fixtures means
 changing that file: an unexpected column fails the run rather than going quietly untested.
@@ -30,6 +32,10 @@ changing that file: an unexpected column fails the run rather than going quietly
 PROJECT_ID=<your project> tests/integration/bootstrap.sh   # once per project
 PROJECT_ID=<your project> tests/integration/run.sh
 ```
+
+A full run takes roughly half an hour, of which the last few minutes are the second
+`terraform apply` described below. `SKIP_REAPPLY_CHECK=true` drops that stage while iterating
+locally.
 
 To see exactly what a run would do to a project without touching it:
 
@@ -80,6 +86,7 @@ eight minutes into a Cloud Build.
 | `TF_SA`            | `bq-pii-classifier-terraform`    | service account Terraform impersonates             |
 | `OPERATOR_ACCOUNT` | active `gcloud` account          | identity the run is attributed to                  |
 | `CI_SERVICE_ACCOUNT` | unset                          | `bootstrap.sh` only: also grant this CI identity   |
+| `SKIP_REAPPLY_CHECK` | `false`                        | `true` drops the second apply in stage 8           |
 
 `LOCK_TIMEOUT_SECONDS`, `LOCK_TTL_SECONDS` and `POLL_TIMEOUT_SECONDS` are the other knobs worth
 knowing about; see [`lib/lock.sh`](lib/lock.sh) and [`run.sh`](run.sh).
@@ -186,6 +193,37 @@ rather than inheriting them from whatever ran last.
 That reset is load-bearing, so it is checked rather than assumed. Right after seeding,
 `lib/assert_tags.py --clean-slate` re-reads every table and fails the run if any policy tag or
 `contains_*` label survived.
+
+## The second apply
+
+The last stage applies the same Terraform a second time and then asserts that
+`standard_dlp_results` — the table the DLP findings land in — still has the `creationTime` it had
+before, and has not lost rows.
+
+The stage exists because a second apply used to do the opposite. DLP extends that table's schema
+at runtime, adding nested fields under `location.content_locations` — image page numbers,
+key/value metadata labels, video time offsets — as the service learns to describe new kinds of
+content. Terraform read those extra columns as drift and planned to remove them, and removing a
+BigQuery column is a `ForceNew` change, so the table was destroyed and recreated and every
+finding in it was lost. `terraform/modules/bigquery/main.tf` now carries
+`lifecycle { ignore_changes = [schema] }` on the resource, and this stage is what keeps it there.
+
+`creationTime` is the assertion that matters: a recreated table gets a new one, whatever the row
+count happens to say. The row count is checked too, and the stage says so explicitly when the
+table is empty, because then that half of the check proves nothing.
+
+**The second apply is not a no-op even when everything is correct.** `random_id.run_id` in
+`modules/bq-remote-function` uses `keepers = { timestamp = timestamp() }`, so it changes on every
+apply and cascades into the source zip and the BigQuery deploy job. Three or four resources are
+replaced every time, correctly. Nothing here asserts an empty plan; it asserts about one table.
+
+That churn is what costs the few minutes, so the stage can be skipped:
+
+```bash
+SKIP_REAPPLY_CHECK=true PROJECT_ID=<your project> tests/integration/run.sh
+```
+
+It defaults to running. A regression test nobody runs is not one.
 
 ## Why there is no teardown
 
