@@ -39,36 +39,36 @@ resource "google_bigquery_table" "standard_dlp_results_table" {
   # use job_name as a cluster to limit the number of bytes scanned to lookup job results
   clustering = ["job_name"]
 
+  # DLP writes its findings into this table itself, and extends the table as it
+  # goes: nested fields appear under location.content_locations whenever the
+  # service learns to describe another kind of content. The additions measured
+  # so far are video_location with its duration and time_offset trees,
+  # image_location.page_number, and metadata_location.key_value_metadata_label
+  # with its key.
+  #
+  # Terraform still owns this schema, so the file below has to be kept current
+  # with what DLP actually writes. When it is not, Terraform reads the service's
+  # columns as drift and plans to drop them, and dropping a BigQuery column is a
+  # ForceNew change that destroys and recreates the table. That is not survivable
+  # here: the Tagger reads this table to choose policy tags, and every query in
+  # docs/common-reporting.md is built on it.
+  #
+  # Two things keep that from turning into data loss. deletion_protection, which
+  # now defaults to true, turns the drop into a failed apply rather than a silent
+  # replacement. And stage 8 of tests/integration/run.sh diffs the live schema
+  # against this file and names the missing fields, so the failure arrives as
+  # something an operator can act on instead of a deletion_protection error.
+  #
+  # The field set here is Google's to decide, not ours. When DLP adds a modality,
+  # regenerate this file from a live table:
+  #
+  #   bq show --schema --format=prettyjson <project>:<dataset>.standard_dlp_results
+  #
+  # and reformat it to match - two-space indent, keys sorted, trailing newline.
   schema = file("modules/bigquery/schema/standard_dlp_results.json")
 
   deletion_protection = var.terraform_data_deletion_protection
   labels = var.default_labels
-
-  # The schema of this table stops being Terraform's to own the moment the
-  # table exists. DLP writes its findings here directly and extends the table
-  # as it goes: new nested fields appear under location.content_locations
-  # whenever the service learns to describe another kind of content. A live
-  # deployment was measured holding 105 fields against the 95 declared here,
-  # and all ten extras were DLP's own additions - image page numbers,
-  # key/value metadata labels, video time offsets.
-  #
-  # Without this block Terraform reads those columns as drift and plans to
-  # remove them. Removing a BigQuery column is a ForceNew change, so the table
-  # is destroyed and recreated, taking every finding accumulated so far with
-  # it. The Tagger reads this table to choose policy tags and the reporting
-  # queries in docs/common-reporting.md are all built on it, so that is a real
-  # loss; with deletion protection enabled the apply fails outright instead.
-  #
-  # Adding the ten fields to the checked-in schema would not fix it. Which
-  # fields DLP adds is decided by the service, not by this repository, and the
-  # arrival of video_location shows it keeps adding them.
-  #
-  # The trade-off is real: an intentional change to the schema file below will
-  # no longer reach tables that already exist. Such a change needs a migration
-  # of its own - an ALTER TABLE, or a deliberate replacement of the table.
-  lifecycle {
-    ignore_changes = [schema]
-  }
 }
 
 resource "google_bigquery_table" "logging_table" {
@@ -77,14 +77,20 @@ resource "google_bigquery_table" "logging_table" {
   # don't change the name so that cloud logging can find it
   table_id = "run_googleapis_com_stdout"
 
-  # Deliberately no ignore_changes here. This table is also written by a Google
-  # service, the Cloud Logging sink, so in principle it could drift the same
-  # way the DLP results table does - but it does not: the same live deployment
-  # measured 82 fields against the 82 declared, because the sink's schema
-  # follows the log entries this solution emits, and those are defined in this
-  # repository. Terraform keeps ownership for that reason. If an apply ever
-  # does plan to remove columns here, the answer is the same lifecycle block
-  # used above, not a hand-edit of the schema file.
+  # This table is written by the Cloud Logging sink, which adds a column every
+  # time the services emit a jsonPayload field it has not seen before. It has
+  # not drifted - a live deployment measured 82 fields against the 82 declared
+  # - and that is not luck: unlike the DLP results table, whose field set is
+  # Google's to decide, every field here comes from logging code in this
+  # repository.
+  #
+  # So the rule is a rule about changing this repository: anyone adding a
+  # structured-logging field to a service must add it to
+  # schema/run_googleapis_com_stdout.json in the same change. Skip that and the
+  # next apply plans to drop the column the sink added, which with
+  # deletion_protection on fails the apply and with it off would destroy the
+  # log history. The drift check in tests/integration/run.sh covers this table
+  # too and will name the missing field.
   time_partitioning {
     type = "DAY"
     #expiration_ms = 604800000 # 7 days
