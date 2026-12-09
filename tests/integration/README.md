@@ -112,19 +112,18 @@ integration.tfvars.tpl  Terraform variables template
 
 `.github/workflows/integration-test.yml` runs exactly the same `run.sh` against a shared project.
 
-It triggers on `pull_request`, and on `workflow_dispatch` for manual runs.
+It triggers on every `pull_request`, and on `workflow_dispatch` for manual runs.
+
+**There is no opt-in.** Every pull request from a branch in this repository runs the integration
+test, and every push to one re-runs it. Nothing has to be labelled or otherwise asked for, because
+a test a maintainer has to remember to request is a test that does not run on the change that
+needed it.
 
 **`pull_request`, deliberately not `pull_request_target`.** The latter runs in the base
 repository's context and so can hand secrets to a workflow that checks out a contributor's code.
 That makes it a fundamentally insecure trigger, and Google's organization-level scanning rejects
 it outright. Under `pull_request` a fork's code simply never receives a secret, which removes the
 hazard rather than managing it.
-
-**The `run-integration-test` label is a cost control, not a security boundary.** Since a fork gets
-no credentials either way, the label's only job is to stop a ten-minute deploy running on every
-push to every pull request. A maintainer adds it to the ones worth the time and the cloud spend,
-and removes it to stop further runs. It stays on across pushes, so each new commit on a labelled
-pull request re-tests automatically.
 
 **A fork's pull request cannot run it, and is skipped rather than failed.** The workflow detects
 `github.event.pull_request.head.repo.fork`, reports in the job summary that a fork has no access
