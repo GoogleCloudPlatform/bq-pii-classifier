@@ -146,5 +146,12 @@ table_scan_limits_json_config = {
 # what the freetext.notes assertion expects.
 promote_mixed_info_types = false
 
-# A test environment: let terraform manage datasets and buckets freely.
-terraform_data_deletion_protection = false
+# Deliberately the same value a real deployment runs with, rather than the
+# unprotected setting a test environment could get away with. The point of this
+# harness is to exercise the configuration users actually have, and deletion
+# protection is load-bearing: it is what turns an apply that would drop a column
+# from the DLP results table into a failure instead of silent data loss.
+#
+# Nothing here runs `terraform destroy`, so this costs the harness nothing. A
+# teardown would need `-var terraform_data_deletion_protection=false`.
+terraform_data_deletion_protection = true
