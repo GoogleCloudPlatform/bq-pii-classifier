@@ -174,12 +174,67 @@ operator_principal() {
 }
 
 # ---------------------------------------------------------------------------
+# Calling Google APIs
+# ---------------------------------------------------------------------------
+
+# How hard retry() tries before giving up, and the base delay it backs off by.
+# The delay grows linearly, so the defaults spend about 30 seconds in total.
+export RETRY_ATTEMPTS="${RETRY_ATTEMPTS:-4}"
+export RETRY_BACKOFF_SECONDS="${RETRY_BACKOFF_SECONDS:-5}"
+
+# Run a command, retrying on failure with a short backoff, and pass its stdout
+# through on success.
+#
+# A single 5xx or timeout from a Google API is ordinary, and without this one
+# of them ends a twenty minute run. It is worse than it sounds, because the
+# call sites assign into a variable: under `set -e` a non-zero exit inside a
+# command substitution ends the script, and because the API's own message went
+# to a discarded stderr, it ended it with nothing printed at all. That is how a
+# transient Cloud Logging blip once killed a full integration run silently.
+#
+# Failure and emptiness stay different things. An empty result is a legitimate
+# answer that some callers treat as a pass; a failed call is not an answer at
+# all, so this returns non-zero and prints the last attempt's stderr, leaving
+# the caller to say what it could not determine. Nothing here may let a failed
+# call be mistaken for an empty one.
+retry() {
+  local attempt=1 status out err
+  err="$(mktemp)"
+
+  while true; do
+    status=0
+    out="$("$@" 2>"${err}")" || status=$?
+
+    if (( status == 0 )); then
+      printf '%s\n' "${out}"
+      rm -f "${err}"
+      return 0
+    fi
+
+    if (( attempt >= RETRY_ATTEMPTS )); then
+      warn "$1 failed ${attempt} time(s), giving up. Last error:"
+      sed 's/^/       /' "${err}" >&2
+      rm -f "${err}"
+      return "${status}"
+    fi
+
+    warn "$1 failed (attempt ${attempt}/${RETRY_ATTEMPTS}), retrying in $(( RETRY_BACKOFF_SECONDS * attempt ))s"
+    sleep $(( RETRY_BACKOFF_SECONDS * attempt ))
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+# ---------------------------------------------------------------------------
 # BigQuery
 # ---------------------------------------------------------------------------
 
 # Run a query and emit raw CSV rows without the header, so callers can parse
 # the output without stripping it themselves.
+#
+# Retried, and non-zero on failure: `set -o pipefail` is what carries a failed
+# query out through the pipe, so a caller that ignores the status gets an empty
+# result rather than an error. Every caller checks it.
 bq_query() {
-  bq --project_id="${PROJECT_ID}" --location="${DATA_REGION}" query \
+  retry bq --project_id="${PROJECT_ID}" --location="${DATA_REGION}" query \
     --nouse_legacy_sql --format=csv --quiet "$1" | tail -n +2
 }

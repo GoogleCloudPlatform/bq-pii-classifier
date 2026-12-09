@@ -288,4 +288,24 @@ This service account is created in a previous step of the deployment. Use only t
 terraform_service_account = "bq-pii-classifier-terraform"
 ```
 
+### Configure Deletion Protection
+
+Deletion protection stops Terraform destroying the BigQuery datasets, tables and GCS buckets the
+solution owns. That includes `standard_dlp_results`, which accumulates every DLP finding the
+solution has ever recorded and is what the "Tagger" reads to choose policy tags and what the
+[reporting queries](common-reporting.md) are built on.
+
+It is enabled by default, so this variable only needs setting to turn it off:
+```
+terraform_data_deletion_protection = true
+```
+
+With it on, an `apply` that would destroy one of those resources fails and tells you so, instead
+of succeeding and taking the data with it.
+
+Tearing an environment down therefore requires opting out explicitly:
+```
+terraform destroy -var terraform_data_deletion_protection=false
+```
+
 

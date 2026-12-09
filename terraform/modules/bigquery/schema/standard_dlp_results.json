@@ -239,6 +239,11 @@
                 "mode": "REPEATED",
                 "name": "bounding_boxes",
                 "type": "RECORD"
+              },
+              {
+                "mode": "NULLABLE",
+                "name": "page_number",
+                "type": "INTEGER"
               }
             ],
             "mode": "NULLABLE",
@@ -275,6 +280,18 @@
                 "mode": "NULLABLE",
                 "name": "storage_label",
                 "type": "RECORD"
+              },
+              {
+                "fields": [
+                  {
+                    "mode": "NULLABLE",
+                    "name": "key",
+                    "type": "STRING"
+                  }
+                ],
+                "mode": "NULLABLE",
+                "name": "key_value_metadata_label",
+                "type": "RECORD"
               }
             ],
             "mode": "NULLABLE",
@@ -307,6 +324,47 @@
             "mode": "NULLABLE",
             "name": "container_version",
             "type": "STRING"
+          },
+          {
+            "fields": [
+              {
+                "fields": [
+                  {
+                    "mode": "NULLABLE",
+                    "name": "seconds",
+                    "type": "INTEGER"
+                  },
+                  {
+                    "mode": "NULLABLE",
+                    "name": "nanos",
+                    "type": "INTEGER"
+                  }
+                ],
+                "mode": "NULLABLE",
+                "name": "time_offset",
+                "type": "RECORD"
+              },
+              {
+                "fields": [
+                  {
+                    "mode": "NULLABLE",
+                    "name": "seconds",
+                    "type": "INTEGER"
+                  },
+                  {
+                    "mode": "NULLABLE",
+                    "name": "nanos",
+                    "type": "INTEGER"
+                  }
+                ],
+                "mode": "NULLABLE",
+                "name": "duration",
+                "type": "RECORD"
+              }
+            ],
+            "mode": "NULLABLE",
+            "name": "video_location",
+            "type": "RECORD"
           }
         ],
         "mode": "REPEATED",

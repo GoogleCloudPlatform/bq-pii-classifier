@@ -544,8 +544,17 @@ variable "taxonomy_name_suffix" {
 
 variable "terraform_data_deletion_protection" {
   type = bool
-  # Allow destroying BQ datasets and GCS buckets. Set to true for production use
-  default = false
+  # Protect BigQuery datasets, tables and GCS buckets from being destroyed by an
+  # apply. On by default: the common case is an environment holding real
+  # inspection history, and losing it to a schema diff Terraform decided to
+  # reconcile is worse than an apply that stops and says so.
+  #
+  # The cost is that `terraform destroy` now fails until the operator opts out,
+  # which is deliberate - tearing an environment down should be something you
+  # asked for:
+  #
+  #   terraform destroy -var terraform_data_deletion_protection=false
+  default = true
 }
 
 variable "default_labels" {

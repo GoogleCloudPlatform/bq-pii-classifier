@@ -36,6 +36,8 @@
 #   5. trigger an inspection run through Cloud Scheduler
 #   6. wait for it by polling Cloud Logging
 #   7. assert policy tags, resource labels and column-level access control
+#   8. assert the checked-in BigQuery schemas still match the live tables
+#   9. apply a second time and assert the DLP results table was not recreated
 #
 # It deliberately does not terraform destroy at the end. The environment is
 # shared and long lived, and the next run re-converges it with its own apply.
@@ -53,6 +55,14 @@ POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-20}"
 # Generous by default, because a cold Maven build in Cloud Build is slow. CI
 # lowers it to keep every stage's own timeout inside the job's budget.
 BUILD_TIMEOUT="${BUILD_TIMEOUT:-40m}"
+# Table the DLP findings land in. Matches the default of
+# standard_dlp_results_table_name in terraform/variables.tf, which
+# integration.tfvars.tpl does not override.
+export DLP_RESULTS_TABLE="${DLP_RESULTS_TABLE:-standard_dlp_results}"
+# Stage 9 is the slowest thing here that is not a build, so it can be turned
+# off while iterating locally. It defaults to running: it is a regression test,
+# and a regression test nobody runs is not one.
+SKIP_REAPPLY_CHECK="${SKIP_REAPPLY_CHECK:-false}"
 
 usage() {
   cat <<EOF
@@ -63,6 +73,8 @@ usage: PROJECT_ID=<project> tests/integration/run.sh [--dry-run]
               project before pointing it at one.
 
 Configuration is read from the environment; see tests/integration/README.md.
+SKIP_REAPPLY_CHECK=true drops the second terraform apply in stage 8, which is
+worth a few minutes when iterating locally.
 EOF
 }
 
@@ -146,7 +158,7 @@ check_preconditions
 # ---------------------------------------------------------------------------
 # 1. Lock
 # ---------------------------------------------------------------------------
-hdr "1/7  Acquiring the integration lock"
+hdr "1/9  Acquiring the integration lock"
 lock_acquire
 
 # ---------------------------------------------------------------------------
@@ -162,7 +174,7 @@ lock_acquire
 # Compute Engine default service account is then unable to push images or write
 # build logs. bootstrap.sh creates the build account these flags name.
 # ---------------------------------------------------------------------------
-hdr "2/7  Building service images (tag ${IMAGE_TAG})"
+hdr "2/9  Building service images (tag ${IMAGE_TAG})"
 echo "  ${TAGGING_DISPATCHER_IMAGE}"
 echo "  ${INSPECTION_DISPATCHER_IMAGE}"
 echo "  ${INSPECTOR_IMAGE}"
@@ -188,13 +200,13 @@ dry_run || ok "Images built"
 # and no PII labels, so everything asserted in stage 7 was applied by this run.
 # DRY_RUN is exported, so the nested script prints its own plan.
 # ---------------------------------------------------------------------------
-hdr "3/7  Resetting the fixtures"
+hdr "3/9  Resetting the fixtures"
 "${INTEGRATION_DIR}/fixtures/seed.sh"
 
 # ---------------------------------------------------------------------------
 # 4. Deploy
 # ---------------------------------------------------------------------------
-hdr "4/7  Deploying with Terraform"
+hdr "4/9  Deploying with Terraform"
 
 log "Rendering tfvars"
 sed \
@@ -255,7 +267,7 @@ dry_run || ok "Deployed"
 # The scheduler job runs inside the perimeter and is the only reachable entry
 # point into a run.
 # ---------------------------------------------------------------------------
-hdr "5/7  Triggering an inspection run"
+hdr "5/9  Triggering an inspection run"
 
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 run_cmd gcloud scheduler jobs resume "${INSPECTION_SCHEDULER}" \
@@ -288,13 +300,19 @@ dry_run || ok "Inspection scheduler fired at ${START_TS}"
 # knowing about and is a pre-existing defect rather than a regression a pull
 # request introduced.
 # ---------------------------------------------------------------------------
-hdr "6/7  Waiting for the run to finish"
+hdr "6/9  Waiting for the run to finish"
 
 # Read the project's logs. $1 is a Cloud Logging filter, $2 a result limit and
 # $3 a gcloud format expression.
+#
+# Retried through retry(), which also means stderr is no longer thrown away:
+# it is reported if every attempt fails, and a failure is non-zero rather than
+# an empty read. Every call site below must therefore handle the status, and
+# none of them may treat "the query failed" as "there was nothing to find" -
+# for the error check at the end of this stage those are opposite verdicts.
 read_logs() {
-  gcloud logging read "$1" --project="${PROJECT_ID}" \
-    --limit="${2:-1000}" --freshness=2h --format="${3:-value(insertId)}" 2>/dev/null
+  retry gcloud logging read "$1" --project="${PROJECT_ID}" \
+    --limit="${2:-1000}" --freshness=2h --format="${3:-value(insertId)}"
 }
 
 if dry_run; then
@@ -309,7 +327,9 @@ else
   deadline=$(( $(date +%s) + POLL_TIMEOUT_SECONDS ))
   while true; do
     dispatched_rows="$(read_logs "${DISPATCH_FILTER}" 200 \
-      'value(jsonPayload.global_run_id,jsonPayload.dispatched_tablespec_table)')"
+      'value(jsonPayload.global_run_id,jsonPayload.dispatched_tablespec_table)')" \
+      || die "Stage 6: could not read the dispatcher's log entries from Cloud Logging.
+     filter: ${DISPATCH_FILTER}"
     if [[ -n "${dispatched_rows}" ]]; then
       RUN_ID="$(awk '{print $1}' <<<"${dispatched_rows}" | sort -u | tail -n 1)"
       break
@@ -329,8 +349,13 @@ else
 
   log "Waiting for the Tagger to finish all ${EXPECTED_TABLES} table(s)"
   while true; do
-    completed="$(read_logs "${TAGGER_END_FILTER}" 200 'value(jsonPayload.global_tracker)' \
-      | sort -u | grep -c . || true)"
+    # Read first, count second. Counting inside the pipe would fold a failed
+    # query into a count of zero and poll on against a run that had already
+    # finished, until the timeout.
+    tagger_ends="$(read_logs "${TAGGER_END_FILTER}" 200 'value(jsonPayload.global_tracker)')" \
+      || die "Stage 6: could not read the Tagger's completion entries from Cloud Logging.
+     filter: ${TAGGER_END_FILTER}"
+    completed="$(sort -u <<<"${tagger_ends}" | grep -c . || true)"
     printf '    tagger completed %s/%s\n' "${completed}" "${EXPECTED_TABLES}"
     (( completed >= EXPECTED_TABLES )) && break
     (( $(date +%s) < deadline )) \
@@ -354,9 +379,20 @@ else
     # The entries are written by the run that just finished, but they become
     # queryable a little later. Give them a bounded chance to appear rather
     # than reporting an empty read as a clean bill of health.
+    local emitted_filter="jsonPayload.global_app=\"bq-pii-classifier\" AND timestamp>=\"${START_TS}\""
+    local emitted_rows
+
     for _ in 1 2 3 4 5 6; do
-      emitted="$(read_logs "jsonPayload.global_app=\"bq-pii-classifier\" AND timestamp>=\"${START_TS}\"" \
-        1000 'value(insertId)' | grep -c . || true)"
+      # The one read that warns instead of dying. This whole function is a
+      # measurement that must never gate the run, so a read it cannot complete
+      # is a measurement it cannot make - which is exactly what the branch
+      # below already reports. Dying here would turn the warning into a gate.
+      if ! emitted_rows="$(read_logs "${emitted_filter}" 1000 'value(insertId)')"; then
+        warn "Could not measure the log sink gap: Cloud Logging could not be read."
+        warn "  This says nothing about the sink; the run itself was verified above."
+        return 0
+      fi
+      emitted="$(grep -c . <<<"${emitted_rows}" || true)"
       (( emitted > 0 )) && break
       sleep 15
     done
@@ -386,10 +422,15 @@ else
   }
   report_log_sink_gap
 
+  # The read whose status matters most. "No rows" is how this stage clears a
+  # run of errors, so a query that failed must never reach that conclusion: an
+  # unreadable log says nothing about whether the run raised anything.
   log "Checking the run reported no errors"
   for log_type in NON_RETRYABLE_EXCEPTIONS_LOG FAILED_DISPATCHED_REQUESTS_LOG; do
-    hits="$(read_logs "jsonPayload.global_app_log=\"${log_type}\" AND timestamp>=\"${START_TS}\"" \
-      100 'value(jsonPayload.global_msg)')"
+    error_filter="jsonPayload.global_app_log=\"${log_type}\" AND timestamp>=\"${START_TS}\""
+    hits="$(read_logs "${error_filter}" 100 'value(jsonPayload.global_msg)')" \
+      || die "Stage 6: could not read ${log_type} entries, so this run cannot be cleared of errors.
+     filter: ${error_filter}"
     if [[ -n "${hits}" ]]; then
       echo "${hits}"
       die "${log_type} entries present in run ${RUN_ID}"
@@ -401,7 +442,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Assertions
 # ---------------------------------------------------------------------------
-hdr "7/7  Asserting the outcome"
+hdr "7/9  Asserting the outcome"
 
 if dry_run; then
   dry_note "python3 lib/assert_tags.py (policy tags and resource labels against expectations.json)"
@@ -470,6 +511,162 @@ else:
     die "Reader should be allowed on ${AC_TABLE}.${AC_ALLOWED} but got: ${allowed_result}"
   fi
   ok "Reader allowed on ${AC_TABLE}.${AC_ALLOWED}"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Schema drift
+#
+# Two tables in the solution's dataset are written by a Google service and grow
+# columns on their own: DLP extends standard_dlp_results as it learns to
+# describe new kinds of content, and the Cloud Logging sink extends
+# run_googleapis_com_stdout whenever a service emits a jsonPayload field it has
+# not seen before.
+#
+# Terraform owns both schemas, so a column the live table has and the
+# checked-in JSON does not is a column the next apply plans to drop. Dropping a
+# BigQuery column is a ForceNew change: with deletion_protection on the apply
+# fails, and with it off the table is destroyed and recreated and the data in
+# it is gone.
+#
+# Neither of those failures tells an operator what to do about it. This one
+# does, which is why it runs before the apply in stage 9 rather than after.
+#
+# The two tables differ in whose job the fix is. The DLP field set is Google's
+# to decide, so the answer there is to regenerate the file. The logging fields
+# come from this repository, so the answer there is that whoever added the
+# structured-logging field should have updated the schema in the same change.
+# ---------------------------------------------------------------------------
+hdr "8/9  Checking the checked-in schemas against the live tables"
+
+if dry_run; then
+  dry_note "python3 lib/assert_schemas.py (live schemas vs terraform/modules/bigquery/schema/*.json)"
+else
+  python3 "${INTEGRATION_DIR}/lib/assert_schemas.py" \
+    || die "Checked-in BigQuery schemas have drifted from the live tables (see above)"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Re-apply
+#
+# Everything above proves a fresh run works. This proves the next one does not
+# take the previous one's data with it.
+#
+# DLP does not just write rows into standard_dlp_results, it extends the
+# table's schema as it goes, adding nested fields under
+# location.content_locations whenever the service learns to describe another
+# kind of content. Terraform used to read those extra columns as drift and
+# plan to remove them, and removing a BigQuery column is a ForceNew change:
+# the table was destroyed and recreated, and every accumulated finding went
+# with it. modules/bigquery/main.tf now carries ignore_changes = [schema] on
+# that resource; this stage is what keeps it there.
+#
+# creationTime is the signal. A recreated table gets a new one, no matter what
+# the row count says, so that is the assertion that matters. The row count is
+# checked as well because it is what a reader actually cares about losing.
+#
+# Deliberately not an assertion about an empty plan. random_id.run_id in
+# modules/bq-remote-function uses keepers = { timestamp = timestamp() }, so it
+# changes on every single apply and cascades into the source zip and the
+# BigQuery deploy job. Three or four resources are replaced on every run, and
+# that is correct. Only the DLP results table is asserted on.
+#
+# That churn is also why the stage costs a few minutes, and why
+# SKIP_REAPPLY_CHECK=true exists.
+#
+# Stage 8 runs first on purpose. The failure this stage reports is accurate but
+# unhelpful on its own, and with deletion_protection on it does not even get
+# that far - the apply fails on the protection instead. Stage 8 turns both into
+# a message that names the fields to add.
+# ---------------------------------------------------------------------------
+hdr "9/9  Re-applying to prove the DLP results table survives"
+
+DLP_TABLE_FQN="${PROJECT_ID}:${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}"
+
+# creationTime as BigQuery reports it, in epoch milliseconds. Retried for the
+# same reason as the log reads, and non-zero on failure so the caller cannot
+# read a failed describe as a missing table.
+dlp_table_creation_time() {
+  retry bq --project_id="${PROJECT_ID}" --location="${DATA_REGION}" \
+    show --format=json "${DLP_TABLE_FQN}" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["creationTime"])'
+}
+
+dlp_table_row_count() {
+  bq_query "SELECT COUNT(*) FROM \`${PROJECT_ID}.${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}\`" \
+    | tr -d '\r'
+}
+
+if [[ "${SKIP_REAPPLY_CHECK}" == "true" ]]; then
+  warn "Skipped: SKIP_REAPPLY_CHECK=true. Nothing here has checked that a second"
+  warn "  terraform apply preserves ${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}."
+elif dry_run; then
+  dry_note "read creationTime and row count of ${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}"
+  dry_note "resume the schedulers, terraform apply a second time with the same tfvars, pause them again"
+  dry_note "require creationTime to be unchanged and the row count not to have fallen"
+else
+  BEFORE_CREATED="$(dlp_table_creation_time)" \
+    || die "Could not read ${DLP_TABLE_FQN}. Stage 4 should have created it."
+  BEFORE_ROWS="$(dlp_table_row_count)" || BEFORE_ROWS=""
+  [[ "${BEFORE_ROWS}" =~ ^[0-9]+$ ]] \
+    || die "Could not count the rows in ${DLP_TABLE_FQN} (got '${BEFORE_ROWS}')"
+  log "Before: creationTime=${BEFORE_CREATED} rows=${BEFORE_ROWS}"
+
+  # Worth saying out loud. The creationTime assertion stands on its own, but
+  # with no findings in the table a reader could mistake this stage for proof
+  # that no data was lost, and there was none to lose.
+  if (( BEFORE_ROWS == 0 )); then
+    warn "${DLP_RESULTS_TABLE} is empty, so the row-count half of this check proves nothing."
+    warn "  The creationTime assertion below still holds."
+  fi
+
+  # Same reason as stage 4: Terraform cannot update a paused Cloud Scheduler
+  # job, and stages 4 and 5 both leave them paused.
+  log "Resuming existing schedulers so Terraform can update them"
+  scheduler_action resume
+
+  log "Applying a second time with the same tfvars"
+  REAPPLY_STATUS=0
+  (
+    cd "${REPO_DIR}/terraform"
+    terraform apply -input=false -auto-approve -var-file="${TFVARS}"
+  ) || REAPPLY_STATUS=$?
+
+  log "Pausing schedulers again"
+  scheduler_action pause
+
+  # A failed apply is the other face of the same bug. With
+  # terraform_data_deletion_protection = true, which is what both example
+  # tfvars set, Terraform is refused the destroy and the upgrade breaks
+  # instead of the data disappearing.
+  if (( REAPPLY_STATUS != 0 )); then
+    die "The second terraform apply failed (exit ${REAPPLY_STATUS}).
+     If it was refused the destruction of ${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}, this is
+     that bug wearing its other face: Terraform planned to replace the table rather than
+     leave the columns DLP added to it alone."
+  fi
+
+  AFTER_CREATED="$(dlp_table_creation_time)" \
+    || die "${DLP_TABLE_FQN} is gone after the second apply. Terraform destroyed it."
+  AFTER_ROWS="$(dlp_table_row_count)" || AFTER_ROWS=""
+  [[ "${AFTER_ROWS}" =~ ^[0-9]+$ ]] \
+    || die "Could not count the rows in ${DLP_TABLE_FQN} after the apply (got '${AFTER_ROWS}')"
+  log "After:  creationTime=${AFTER_CREATED} rows=${AFTER_ROWS}"
+
+  if [[ "${AFTER_CREATED}" != "${BEFORE_CREATED}" ]]; then
+    die "${SOLUTION_DATASET}.${DLP_RESULTS_TABLE} was destroyed and recreated by the second apply.
+     creationTime ${BEFORE_CREATED} -> ${AFTER_CREATED}, rows ${BEFORE_ROWS} -> ${AFTER_ROWS}.
+     Every DLP finding the table held is gone, and with it the inspection history the
+     Tagger and docs/common-reporting.md read.
+     DLP extends this table's schema at runtime, so terraform/modules/bigquery/main.tf has
+     to keep lifecycle { ignore_changes = [schema] } on standard_dlp_results_table."
+  fi
+
+  if (( AFTER_ROWS < BEFORE_ROWS )); then
+    die "${SOLUTION_DATASET}.${DLP_RESULTS_TABLE} kept its creationTime (${AFTER_CREATED}) but lost rows
+     across the second apply: ${BEFORE_ROWS} -> ${AFTER_ROWS}."
+  fi
+
+  ok "DLP results table survived: creationTime ${AFTER_CREATED} unchanged, rows ${BEFORE_ROWS} -> ${AFTER_ROWS}"
 fi
 
 # The lock is released by the EXIT trap, including on every failure above.

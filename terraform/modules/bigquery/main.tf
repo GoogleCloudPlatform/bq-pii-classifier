@@ -39,6 +39,32 @@ resource "google_bigquery_table" "standard_dlp_results_table" {
   # use job_name as a cluster to limit the number of bytes scanned to lookup job results
   clustering = ["job_name"]
 
+  # DLP writes its findings into this table itself, and extends the table as it
+  # goes: nested fields appear under location.content_locations whenever the
+  # service learns to describe another kind of content. The additions measured
+  # so far are video_location with its duration and time_offset trees,
+  # image_location.page_number, and metadata_location.key_value_metadata_label
+  # with its key.
+  #
+  # Terraform still owns this schema, so the file below has to be kept current
+  # with what DLP actually writes. When it is not, Terraform reads the service's
+  # columns as drift and plans to drop them, and dropping a BigQuery column is a
+  # ForceNew change that destroys and recreates the table. That is not survivable
+  # here: the Tagger reads this table to choose policy tags, and every query in
+  # docs/common-reporting.md is built on it.
+  #
+  # Two things keep that from turning into data loss. deletion_protection, which
+  # now defaults to true, turns the drop into a failed apply rather than a silent
+  # replacement. And stage 8 of tests/integration/run.sh diffs the live schema
+  # against this file and names the missing fields, so the failure arrives as
+  # something an operator can act on instead of a deletion_protection error.
+  #
+  # The field set here is Google's to decide, not ours. When DLP adds a modality,
+  # regenerate this file from a live table:
+  #
+  #   bq show --schema --format=prettyjson <project>:<dataset>.standard_dlp_results
+  #
+  # and reformat it to match - two-space indent, keys sorted, trailing newline.
   schema = file("modules/bigquery/schema/standard_dlp_results.json")
 
   deletion_protection = var.terraform_data_deletion_protection
@@ -51,6 +77,20 @@ resource "google_bigquery_table" "logging_table" {
   # don't change the name so that cloud logging can find it
   table_id = "run_googleapis_com_stdout"
 
+  # This table is written by the Cloud Logging sink, which adds a column every
+  # time the services emit a jsonPayload field it has not seen before. It has
+  # not drifted - a live deployment measured 82 fields against the 82 declared
+  # - and that is not luck: unlike the DLP results table, whose field set is
+  # Google's to decide, every field here comes from logging code in this
+  # repository.
+  #
+  # So the rule is a rule about changing this repository: anyone adding a
+  # structured-logging field to a service must add it to
+  # schema/run_googleapis_com_stdout.json in the same change. Skip that and the
+  # next apply plans to drop the column the sink added, which with
+  # deletion_protection on fails the apply and with it off would destroy the
+  # log history. The drift check in tests/integration/run.sh covers this table
+  # too and will name the missing field.
   time_partitioning {
     type = "DAY"
     #expiration_ms = 604800000 # 7 days
