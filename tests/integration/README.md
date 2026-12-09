@@ -20,7 +20,9 @@ ends up enforcing the policy tags the solution applies.
    `customers.customer_id`. A tag nothing enforces is worthless, and this is the only stage that
    catches that. The refusal has to name a policy tag, because a reader that simply lacked read
    access would also be denied and would prove nothing.
-6. **A second `terraform apply` does not destroy the accumulated DLP findings.** See
+6. **The checked-in BigQuery schemas still match the live tables.** See
+   [schema drift](#schema-drift) below.
+7. **A second `terraform apply` does not destroy the accumulated DLP findings.** See
    [the second apply](#the-second-apply) below.
 
 Expected results live in [`expectations.json`](expectations.json). Changing the fixtures means
@@ -35,7 +37,7 @@ PROJECT_ID=<your project> tests/integration/run.sh
 
 A full run takes roughly half an hour, of which the last few minutes are the second
 `terraform apply` described below. `SKIP_REAPPLY_CHECK=true` drops that stage while iterating
-locally.
+locally; the schema drift check before it is seconds and always runs.
 
 To see exactly what a run would do to a project without touching it:
 
@@ -86,7 +88,7 @@ eight minutes into a Cloud Build.
 | `TF_SA`            | `bq-pii-classifier-terraform`    | service account Terraform impersonates             |
 | `OPERATOR_ACCOUNT` | active `gcloud` account          | identity the run is attributed to                  |
 | `CI_SERVICE_ACCOUNT` | unset                          | `bootstrap.sh` only: also grant this CI identity   |
-| `SKIP_REAPPLY_CHECK` | `false`                        | `true` drops the second apply in stage 8           |
+| `SKIP_REAPPLY_CHECK` | `false`                        | `true` drops the second apply in stage 9           |
 
 `LOCK_TIMEOUT_SECONDS`, `LOCK_TTL_SECONDS` and `POLL_TIMEOUT_SECONDS` are the other knobs worth
 knowing about; see [`lib/lock.sh`](lib/lock.sh) and [`run.sh`](run.sh).
@@ -100,6 +102,7 @@ lib/common.sh           environment-driven config and shared helpers
 lib/lock.sh             GCS advisory lock
 lib/lock_test.sh        offline unit test for the lock, needs no credentials
 lib/assert_tags.py      tag, label and clean-slate assertions
+lib/assert_schemas.py   checked-in BigQuery schemas against the live tables
 fixtures/seed.sh        create or reset the synthetic PII tables
 expectations.json       ground truth
 integration.tfvars.tpl  Terraform variables template
@@ -194,20 +197,66 @@ That reset is load-bearing, so it is checked rather than assumed. Right after se
 `lib/assert_tags.py --clean-slate` re-reads every table and fails the run if any policy tag or
 `contains_*` label survived.
 
+## Schema drift
+
+Two tables in the solution's dataset are written by a Google service rather than by Terraform, and
+both grow columns on their own:
+
+| Table | Who adds fields | Whose job it is to keep the JSON current |
+| ----- | --------------- | ---------------------------------------- |
+| `standard_dlp_results` | DLP, as it learns to describe new kinds of content | regenerate the file from a live table |
+| `run_googleapis_com_stdout` | the Cloud Logging sink, when a service emits a new `jsonPayload` field | **whoever adds the logging field, in the same change** |
+
+Terraform owns both schemas. A field the live table has and the checked-in JSON does not is a
+column the next apply plans to drop, and dropping a BigQuery column is a `ForceNew` change: the
+table is destroyed and recreated and its data is gone. `terraform_data_deletion_protection` now
+defaults to `true`, so that becomes a failed apply rather than silent data loss — but a
+`deletion_protection` error does not tell an operator what to do about it.
+
+Stage 8 does. It diffs both live schemas against the files and names the fields that are missing:
+
+```
+  FAIL schema drift: bq_pii_classifier.standard_dlp_results has 2 field(s) not in
+       terraform/modules/bigquery/schema/standard_dlp_results.json:
+         + location.content_locations.audio_location
+         + location.content_locations.audio_location.duration
+       Add them to the schema file; terraform will otherwise try to drop them
+       and the apply will fail on deletion_protection.
+```
+
+Records are listed alongside their children, because Terraform drops the whole subtree and naming
+only the leaves would under-report what is about to be lost. It runs before stage 9 so this
+message arrives instead of the apply's.
+
+To adopt what DLP has added:
+
+```bash
+bq --project_id=<project> show --schema --format=prettyjson \
+  <project>:<dataset>.standard_dlp_results
+```
+
+Reformat to match the file — two-space indent, keys sorted, trailing newline — and check the diff
+is additions only.
+
+## Deletion protection
+
+`integration.tfvars.tpl` sets `terraform_data_deletion_protection = true`, deliberately matching
+what a real deployment runs rather than the unprotected setting a disposable test project could
+get away with. Protection is the thing standing between a schema diff and lost inspection history,
+so the harness exercises it rather than testing around it.
+
+Nothing here runs `terraform destroy`, so this costs the harness nothing. A teardown would need
+`-var terraform_data_deletion_protection=false`.
+
 ## The second apply
 
 The last stage applies the same Terraform a second time and then asserts that
 `standard_dlp_results` — the table the DLP findings land in — still has the `creationTime` it had
 before, and has not lost rows.
 
-The stage exists because a second apply used to do the opposite. DLP extends that table's schema
-at runtime, adding nested fields under `location.content_locations` — image page numbers,
-key/value metadata labels, video time offsets — as the service learns to describe new kinds of
-content. Terraform read those extra columns as drift and planned to remove them, and removing a
-BigQuery column is a `ForceNew` change, so the table was destroyed and recreated and every
-finding in it was lost. `terraform/modules/bigquery/main.tf` now carries
-`lifecycle { ignore_changes = [schema] }` on the resource, and this stage is what keeps it there.
-
+The stage exists because a second apply used to do the opposite, destroying and recreating the
+table over the columns DLP had added to it. Stage 8 and deletion protection should both now catch
+that first, and this stage is the backstop that proves no replacement actually happened.
 `creationTime` is the assertion that matters: a recreated table gets a new one, whatever the row
 count happens to say. The row count is checked too, and the stage says so explicitly when the
 table is empty, because then that half of the check proves nothing.

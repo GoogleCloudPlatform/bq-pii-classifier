@@ -36,7 +36,8 @@
 #   5. trigger an inspection run through Cloud Scheduler
 #   6. wait for it by polling Cloud Logging
 #   7. assert policy tags, resource labels and column-level access control
-#   8. apply a second time and assert the DLP results table was not recreated
+#   8. assert the checked-in BigQuery schemas still match the live tables
+#   9. apply a second time and assert the DLP results table was not recreated
 #
 # It deliberately does not terraform destroy at the end. The environment is
 # shared and long lived, and the next run re-converges it with its own apply.
@@ -57,8 +58,8 @@ BUILD_TIMEOUT="${BUILD_TIMEOUT:-40m}"
 # Table the DLP findings land in. Matches the default of
 # standard_dlp_results_table_name in terraform/variables.tf, which
 # integration.tfvars.tpl does not override.
-DLP_RESULTS_TABLE="${DLP_RESULTS_TABLE:-standard_dlp_results}"
-# Stage 8 is the slowest thing here that is not a build, so it can be turned
+export DLP_RESULTS_TABLE="${DLP_RESULTS_TABLE:-standard_dlp_results}"
+# Stage 9 is the slowest thing here that is not a build, so it can be turned
 # off while iterating locally. It defaults to running: it is a regression test,
 # and a regression test nobody runs is not one.
 SKIP_REAPPLY_CHECK="${SKIP_REAPPLY_CHECK:-false}"
@@ -157,7 +158,7 @@ check_preconditions
 # ---------------------------------------------------------------------------
 # 1. Lock
 # ---------------------------------------------------------------------------
-hdr "1/8  Acquiring the integration lock"
+hdr "1/9  Acquiring the integration lock"
 lock_acquire
 
 # ---------------------------------------------------------------------------
@@ -173,7 +174,7 @@ lock_acquire
 # Compute Engine default service account is then unable to push images or write
 # build logs. bootstrap.sh creates the build account these flags name.
 # ---------------------------------------------------------------------------
-hdr "2/8  Building service images (tag ${IMAGE_TAG})"
+hdr "2/9  Building service images (tag ${IMAGE_TAG})"
 echo "  ${TAGGING_DISPATCHER_IMAGE}"
 echo "  ${INSPECTION_DISPATCHER_IMAGE}"
 echo "  ${INSPECTOR_IMAGE}"
@@ -199,13 +200,13 @@ dry_run || ok "Images built"
 # and no PII labels, so everything asserted in stage 7 was applied by this run.
 # DRY_RUN is exported, so the nested script prints its own plan.
 # ---------------------------------------------------------------------------
-hdr "3/8  Resetting the fixtures"
+hdr "3/9  Resetting the fixtures"
 "${INTEGRATION_DIR}/fixtures/seed.sh"
 
 # ---------------------------------------------------------------------------
 # 4. Deploy
 # ---------------------------------------------------------------------------
-hdr "4/8  Deploying with Terraform"
+hdr "4/9  Deploying with Terraform"
 
 log "Rendering tfvars"
 sed \
@@ -266,7 +267,7 @@ dry_run || ok "Deployed"
 # The scheduler job runs inside the perimeter and is the only reachable entry
 # point into a run.
 # ---------------------------------------------------------------------------
-hdr "5/8  Triggering an inspection run"
+hdr "5/9  Triggering an inspection run"
 
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 run_cmd gcloud scheduler jobs resume "${INSPECTION_SCHEDULER}" \
@@ -299,7 +300,7 @@ dry_run || ok "Inspection scheduler fired at ${START_TS}"
 # knowing about and is a pre-existing defect rather than a regression a pull
 # request introduced.
 # ---------------------------------------------------------------------------
-hdr "6/8  Waiting for the run to finish"
+hdr "6/9  Waiting for the run to finish"
 
 # Read the project's logs. $1 is a Cloud Logging filter, $2 a result limit and
 # $3 a gcloud format expression.
@@ -412,7 +413,7 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Assertions
 # ---------------------------------------------------------------------------
-hdr "7/8  Asserting the outcome"
+hdr "7/9  Asserting the outcome"
 
 if dry_run; then
   dry_note "python3 lib/assert_tags.py (policy tags and resource labels against expectations.json)"
@@ -484,7 +485,39 @@ else:
 fi
 
 # ---------------------------------------------------------------------------
-# 8. Re-apply
+# 8. Schema drift
+#
+# Two tables in the solution's dataset are written by a Google service and grow
+# columns on their own: DLP extends standard_dlp_results as it learns to
+# describe new kinds of content, and the Cloud Logging sink extends
+# run_googleapis_com_stdout whenever a service emits a jsonPayload field it has
+# not seen before.
+#
+# Terraform owns both schemas, so a column the live table has and the
+# checked-in JSON does not is a column the next apply plans to drop. Dropping a
+# BigQuery column is a ForceNew change: with deletion_protection on the apply
+# fails, and with it off the table is destroyed and recreated and the data in
+# it is gone.
+#
+# Neither of those failures tells an operator what to do about it. This one
+# does, which is why it runs before the apply in stage 9 rather than after.
+#
+# The two tables differ in whose job the fix is. The DLP field set is Google's
+# to decide, so the answer there is to regenerate the file. The logging fields
+# come from this repository, so the answer there is that whoever added the
+# structured-logging field should have updated the schema in the same change.
+# ---------------------------------------------------------------------------
+hdr "8/9  Checking the checked-in schemas against the live tables"
+
+if dry_run; then
+  dry_note "python3 lib/assert_schemas.py (live schemas vs terraform/modules/bigquery/schema/*.json)"
+else
+  python3 "${INTEGRATION_DIR}/lib/assert_schemas.py" \
+    || die "Checked-in BigQuery schemas have drifted from the live tables (see above)"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Re-apply
 #
 # Everything above proves a fresh run works. This proves the next one does not
 # take the previous one's data with it.
@@ -510,8 +543,13 @@ fi
 #
 # That churn is also why the stage costs a few minutes, and why
 # SKIP_REAPPLY_CHECK=true exists.
+#
+# Stage 8 runs first on purpose. The failure this stage reports is accurate but
+# unhelpful on its own, and with deletion_protection on it does not even get
+# that far - the apply fails on the protection instead. Stage 8 turns both into
+# a message that names the fields to add.
 # ---------------------------------------------------------------------------
-hdr "8/8  Re-applying to prove the DLP results table survives"
+hdr "9/9  Re-applying to prove the DLP results table survives"
 
 DLP_TABLE_FQN="${PROJECT_ID}:${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}"
 
