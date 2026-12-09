@@ -157,7 +157,7 @@ jobs:
           service_account: ${{ vars.INTEGRATION_SERVICE_ACCOUNT || secrets.INTEGRATION_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       # The repository declares required_version >= 1.12.1, so CI runs exactly
       # that floor and proves the declared minimum still works. The wrapper is
