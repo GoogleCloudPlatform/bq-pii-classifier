@@ -304,9 +304,15 @@ hdr "6/9  Waiting for the run to finish"
 
 # Read the project's logs. $1 is a Cloud Logging filter, $2 a result limit and
 # $3 a gcloud format expression.
+#
+# Retried through retry(), which also means stderr is no longer thrown away:
+# it is reported if every attempt fails, and a failure is non-zero rather than
+# an empty read. Every call site below must therefore handle the status, and
+# none of them may treat "the query failed" as "there was nothing to find" -
+# for the error check at the end of this stage those are opposite verdicts.
 read_logs() {
-  gcloud logging read "$1" --project="${PROJECT_ID}" \
-    --limit="${2:-1000}" --freshness=2h --format="${3:-value(insertId)}" 2>/dev/null
+  retry gcloud logging read "$1" --project="${PROJECT_ID}" \
+    --limit="${2:-1000}" --freshness=2h --format="${3:-value(insertId)}"
 }
 
 if dry_run; then
@@ -321,7 +327,9 @@ else
   deadline=$(( $(date +%s) + POLL_TIMEOUT_SECONDS ))
   while true; do
     dispatched_rows="$(read_logs "${DISPATCH_FILTER}" 200 \
-      'value(jsonPayload.global_run_id,jsonPayload.dispatched_tablespec_table)')"
+      'value(jsonPayload.global_run_id,jsonPayload.dispatched_tablespec_table)')" \
+      || die "Stage 6: could not read the dispatcher's log entries from Cloud Logging.
+     filter: ${DISPATCH_FILTER}"
     if [[ -n "${dispatched_rows}" ]]; then
       RUN_ID="$(awk '{print $1}' <<<"${dispatched_rows}" | sort -u | tail -n 1)"
       break
@@ -341,8 +349,13 @@ else
 
   log "Waiting for the Tagger to finish all ${EXPECTED_TABLES} table(s)"
   while true; do
-    completed="$(read_logs "${TAGGER_END_FILTER}" 200 'value(jsonPayload.global_tracker)' \
-      | sort -u | grep -c . || true)"
+    # Read first, count second. Counting inside the pipe would fold a failed
+    # query into a count of zero and poll on against a run that had already
+    # finished, until the timeout.
+    tagger_ends="$(read_logs "${TAGGER_END_FILTER}" 200 'value(jsonPayload.global_tracker)')" \
+      || die "Stage 6: could not read the Tagger's completion entries from Cloud Logging.
+     filter: ${TAGGER_END_FILTER}"
+    completed="$(sort -u <<<"${tagger_ends}" | grep -c . || true)"
     printf '    tagger completed %s/%s\n' "${completed}" "${EXPECTED_TABLES}"
     (( completed >= EXPECTED_TABLES )) && break
     (( $(date +%s) < deadline )) \
@@ -366,9 +379,20 @@ else
     # The entries are written by the run that just finished, but they become
     # queryable a little later. Give them a bounded chance to appear rather
     # than reporting an empty read as a clean bill of health.
+    local emitted_filter="jsonPayload.global_app=\"bq-pii-classifier\" AND timestamp>=\"${START_TS}\""
+    local emitted_rows
+
     for _ in 1 2 3 4 5 6; do
-      emitted="$(read_logs "jsonPayload.global_app=\"bq-pii-classifier\" AND timestamp>=\"${START_TS}\"" \
-        1000 'value(insertId)' | grep -c . || true)"
+      # The one read that warns instead of dying. This whole function is a
+      # measurement that must never gate the run, so a read it cannot complete
+      # is a measurement it cannot make - which is exactly what the branch
+      # below already reports. Dying here would turn the warning into a gate.
+      if ! emitted_rows="$(read_logs "${emitted_filter}" 1000 'value(insertId)')"; then
+        warn "Could not measure the log sink gap: Cloud Logging could not be read."
+        warn "  This says nothing about the sink; the run itself was verified above."
+        return 0
+      fi
+      emitted="$(grep -c . <<<"${emitted_rows}" || true)"
       (( emitted > 0 )) && break
       sleep 15
     done
@@ -398,10 +422,15 @@ else
   }
   report_log_sink_gap
 
+  # The read whose status matters most. "No rows" is how this stage clears a
+  # run of errors, so a query that failed must never reach that conclusion: an
+  # unreadable log says nothing about whether the run raised anything.
   log "Checking the run reported no errors"
   for log_type in NON_RETRYABLE_EXCEPTIONS_LOG FAILED_DISPATCHED_REQUESTS_LOG; do
-    hits="$(read_logs "jsonPayload.global_app_log=\"${log_type}\" AND timestamp>=\"${START_TS}\"" \
-      100 'value(jsonPayload.global_msg)')"
+    error_filter="jsonPayload.global_app_log=\"${log_type}\" AND timestamp>=\"${START_TS}\""
+    hits="$(read_logs "${error_filter}" 100 'value(jsonPayload.global_msg)')" \
+      || die "Stage 6: could not read ${log_type} entries, so this run cannot be cleared of errors.
+     filter: ${error_filter}"
     if [[ -n "${hits}" ]]; then
       echo "${hits}"
       die "${log_type} entries present in run ${RUN_ID}"
@@ -553,10 +582,12 @@ hdr "9/9  Re-applying to prove the DLP results table survives"
 
 DLP_TABLE_FQN="${PROJECT_ID}:${SOLUTION_DATASET}.${DLP_RESULTS_TABLE}"
 
-# creationTime as BigQuery reports it, in epoch milliseconds.
+# creationTime as BigQuery reports it, in epoch milliseconds. Retried for the
+# same reason as the log reads, and non-zero on failure so the caller cannot
+# read a failed describe as a missing table.
 dlp_table_creation_time() {
-  bq --project_id="${PROJECT_ID}" --location="${DATA_REGION}" \
-    show --format=json "${DLP_TABLE_FQN}" 2>/dev/null \
+  retry bq --project_id="${PROJECT_ID}" --location="${DATA_REGION}" \
+    show --format=json "${DLP_TABLE_FQN}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["creationTime"])'
 }
 
