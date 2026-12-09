@@ -21,7 +21,7 @@
 
     <groupId>com.google.cloud.pso</groupId>
     <artifactId>bq-pii-classifier-library</artifactId>
-    <version>2.0.0</version>
+    <version>2.1.5</version>
     <name>bq-pii-classifier-library</name>
     <description>Core code of the bq-pii-classifier solution</description>
 
@@ -29,7 +29,7 @@
     <parent>
         <groupId>com.google.cloud.pso</groupId>
         <artifactId>bq-pii-classifier</artifactId>
-        <version>2.0.0</version>
+        <version>2.1.5</version>
     </parent>
 
 
