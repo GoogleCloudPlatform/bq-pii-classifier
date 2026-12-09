@@ -21,7 +21,7 @@
 
     <groupId>com.google.cloud.pso</groupId>
     <artifactId>bq-pii-classifier-dispatcher-app</artifactId>
-    <version>2.0.0</version>
+    <version>2.1.5</version>
     <name>bq-pii-classifier-inspection-dispatcher-app</name>
     <description>Dispatcher Service of the BQ PII Classifier in Inspection mode</description>
 
@@ -29,7 +29,7 @@
     <parent>
         <groupId>com.google.cloud.pso</groupId>
         <artifactId>bq-pii-classifier</artifactId>
-        <version>2.0.0</version>
+        <version>2.1.5</version>
     </parent>
 
     <dependencies>
