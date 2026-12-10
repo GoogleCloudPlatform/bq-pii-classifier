@@ -16,28 +16,29 @@
 # inspection, and asserts what it tagged. See tests/integration/README.md.
 name: Integration test
 
+# Every pull request runs this. There is no opt-in: a test a maintainer has to
+# remember to ask for is a test that does not run on the change that needed it.
+#
 # `pull_request`, deliberately not `pull_request_target`. The latter runs in the
 # context of the base repository and hands secrets to a workflow checking out a
 # contributor's code, which is why it is treated as a fundamentally insecure
 # trigger and cannot pass this organization's security scanning.
 #
-# The trade-off is that a pull request from a fork gets no secrets at all and so
-# cannot reach the integration project. The job detects that and skips with an
-# explanation rather than failing; a maintainer runs it for the fork through
-# workflow_dispatch, which executes from the base repository where the secrets
-# live.
+# The consequence is that a pull request from a fork gets no secrets at all and
+# so cannot reach the integration project. The gate job below detects that and
+# skips with an explanation rather than failing; a maintainer runs it for the
+# fork through workflow_dispatch, which executes from the base repository where
+# the secrets live. That manual path is the only reason workflow_dispatch is
+# here.
 #
-# `opened` is in the type list so that the workflow is triggered by a pull
-# request that is opened and then never pushed to again. Without it such a
-# pull request produces no run at all, and a check that never runs is not
-# reported as skipped, it is simply absent, which leaves a reviewer unable to
-# tell the integration test apart from one that was never wired up. Running on
-# open costs nothing: the gate job below still decides whether any deploy
-# happens, so an unlabelled pull request skips immediately, but it does so
-# visibly.
+# The three types are the default set for `pull_request`, spelled out so that
+# `opened` is visibly part of it: a pull request that is opened and then never
+# pushed to again still has to produce a run, because a check that never runs is
+# absent rather than reported, and a reviewer cannot tell that apart from a test
+# that was never wired up.
 on:
   pull_request:
-    types: [opened, labeled, synchronize, reopened]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       ref:
@@ -67,19 +68,10 @@ jobs:
     name: Gate
     # Reads the event payload only: no checkout, no cloud access.
     permissions: {}
-    # The label is a cost control, not a security boundary. Under
-    # `pull_request` a fork's code never sees a secret, so the label's job is
-    # only to keep a full deploy from running on every push to every pull
-    # request. A maintainer adds it to the ones worth the ten minutes and the
-    # cloud spend, and takes it off to stop further runs.
-    #
-    # On a `labeled` event only the gate label starts a run, so adding some
-    # unrelated label to a pull request that already carries the gate does not
-    # kick off another deployment.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'run-integration-test') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'run-integration-test'))
+    # Deliberately unconditional. The one thing that still stops a run is the
+    # fork check in the step below, and that is not a policy decision: GitHub
+    # does not hand repository secrets to a `pull_request` run from a fork, so
+    # such a run has nothing to authenticate with and can only be skipped.
     runs-on: ubuntu-latest
     outputs:
       should_run: ${{ steps.decide.outputs.should_run }}
